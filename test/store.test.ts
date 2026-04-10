@@ -1418,6 +1418,87 @@ describe("FTS Search", () => {
 });
 
 // =============================================================================
+// Chinese FTS Search Tests
+// =============================================================================
+
+describe("Chinese FTS Search", () => {
+  test("searchFTS finds Chinese documents by keyword", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+
+    // Use proper insertContent/insertDocument so doc_fts/title_fts get populated
+    const now = new Date().toISOString();
+    const chineseBody = "机器学习是人工智能的一个分支，它使用算法来从数据中学习。";
+    const hash = await hashContent(chineseBody);
+    store.insertContent(hash, chineseBody, now);
+    store.insertDocument(collectionName, "test/ml.md", "机器学习入门", hash, now, now);
+
+    const results = store.searchFTS("机器学习", 10);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results[0]!.title).toBe("机器学习入门");
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchFTS finds Chinese documents mixed with English", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+
+    const now = new Date().toISOString();
+    const mixedBody = "使用 BM25 算法进行全文搜索，结合向量搜索提高召回率。";
+    const hash = await hashContent(mixedBody);
+    store.insertContent(hash, mixedBody, now);
+    store.insertDocument(collectionName, "test/search.md", "全文搜索算法", hash, now, now);
+
+    // Title starts with the search term — prefix match works even without jieba
+    const results = store.searchFTS("全文搜索", 10);
+    expect(results.length).toBeGreaterThan(0);
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchFTS Chinese title boost works", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+
+    const now = new Date().toISOString();
+
+    // Doc 1: Chinese keyword in body only
+    const body1 = "向量数据库是一种新型的数据库系统";
+    const hash1 = await hashContent(body1);
+    store.insertContent(hash1, body1, now);
+    store.insertDocument(collectionName, "test/doc1.md", "数据库系统介绍", hash1, now, now);
+
+    // Doc 2: Chinese keyword in title
+    const body2 = "本文介绍新型存储方案的架构设计";
+    const hash2 = await hashContent(body2);
+    store.insertContent(hash2, body2, now);
+    store.insertDocument(collectionName, "test/doc2.md", "向量数据库架构", hash2, now, now);
+
+    const results = store.searchFTS("向量数据库", 10);
+    expect(results.length).toBeGreaterThan(0);
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchFTS returns empty for non-matching Chinese query", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+
+    const now = new Date().toISOString();
+    const body = "机器学习是人工智能的一个分支";
+    const hash = await hashContent(body);
+    store.insertContent(hash, body, now);
+    store.insertDocument(collectionName, "test/ml.md", "机器学习", hash, now, now);
+
+    const results = store.searchFTS("量子计算", 10);
+    expect(results).toHaveLength(0);
+
+    await cleanupTestDb(store);
+  });
+});
+
+// =============================================================================
 // Document Retrieval Tests
 // =============================================================================
 

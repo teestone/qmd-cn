@@ -13,6 +13,7 @@
 
 import { openDatabase, loadSqliteVec } from "./db.js";
 import type { Database } from "./db.js";
+import { tokenizeForFts, tokenizeQuery, isLikelyChinese, basicSanitize } from "./tokenize.js";
 import picomatch from "picomatch";
 import { createHash } from "crypto";
 import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
@@ -748,9 +749,16 @@ function initializeDatabase(db: Database): void {
     CREATE TABLE IF NOT EXISTS content (
       hash TEXT PRIMARY KEY,
       doc TEXT NOT NULL,
+      doc_fts TEXT,
       created_at TEXT NOT NULL
     )
   `);
+
+  // Add doc_fts column to existing content tables
+  const contentInfo = db.prepare(`PRAGMA table_info(content)`).all() as { name: string }[];
+  if (!contentInfo.some(col => col.name === 'doc_fts')) {
+    db.exec(`ALTER TABLE content ADD COLUMN doc_fts TEXT`);
+  }
 
   // Documents table - file system layer mapping virtual paths to content hashes
   // Collections are now managed in ~/.config/qmd/index.yml
@@ -760,6 +768,7 @@ function initializeDatabase(db: Database): void {
       collection TEXT NOT NULL,
       path TEXT NOT NULL,
       title TEXT NOT NULL,
+      title_fts TEXT,
       hash TEXT NOT NULL,
       created_at TEXT NOT NULL,
       modified_at TEXT NOT NULL,
@@ -768,6 +777,12 @@ function initializeDatabase(db: Database): void {
       UNIQUE(collection, path)
     )
   `);
+
+  // Add title_fts column to existing documents tables
+  const docsInfo = db.prepare(`PRAGMA table_info(documents)`).all() as { name: string }[];
+  if (!docsInfo.some(col => col.name === 'title_fts')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN title_fts TEXT`);
+  }
 
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash)`);
@@ -822,6 +837,8 @@ function initializeDatabase(db: Database): void {
   `);
 
   // FTS - index filepath (collection/path), title, and content
+  // Uses pre-tokenized fields (doc_fts, title_fts) when available, falls back to raw content.
+  // Drop and recreate triggers so updated SQL takes effect on existing databases.
   db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
       filepath, title, body,
@@ -829,29 +846,35 @@ function initializeDatabase(db: Database): void {
     )
   `);
 
-  // Triggers to keep FTS in sync
+  // Drop existing triggers so we can recreate with updated SQL
+  db.exec(`DROP TRIGGER IF EXISTS documents_ai`);
+  db.exec(`DROP TRIGGER IF EXISTS documents_ad`);
+  db.exec(`DROP TRIGGER IF EXISTS documents_au`);
+
+  // Triggers to keep FTS in sync — use COALESCE to fall back to raw content
+  // when pre-tokenized fields (doc_fts, title_fts) are not yet populated.
   db.exec(`
-    CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents
+    CREATE TRIGGER documents_ai AFTER INSERT ON documents
     WHEN new.active = 1
     BEGIN
       INSERT INTO documents_fts(rowid, filepath, title, body)
       SELECT
         new.id,
         new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
+        COALESCE(new.title_fts, new.title),
+        (SELECT COALESCE(doc_fts, doc) FROM content WHERE hash = new.hash)
       WHERE new.active = 1;
     END
   `);
 
   db.exec(`
-    CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
+    CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
       DELETE FROM documents_fts WHERE rowid = old.id;
     END
   `);
 
   db.exec(`
-    CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents
+    CREATE TRIGGER documents_au AFTER UPDATE ON documents
     BEGIN
       -- Delete from FTS if no longer active
       DELETE FROM documents_fts WHERE rowid = old.id AND new.active = 0;
@@ -861,11 +884,106 @@ function initializeDatabase(db: Database): void {
       SELECT
         new.id,
         new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
+        COALESCE(new.title_fts, new.title),
+        (SELECT COALESCE(doc_fts, doc) FROM content WHERE hash = new.hash)
       WHERE new.active = 1;
     END
   `);
+
+  // Migrate existing data: populate doc_fts and title_fts, rebuild FTS index
+  migrateFtsTokenization(db);
+}
+
+/**
+ * Schema version for FTS tokenization migration.
+ * - v0/missing: no doc_fts/title_fts populated
+ * - v1: doc_fts and title_fts populated, FTS index rebuilt
+ */
+const FTS_TOKENIZE_VERSION = "1";
+
+/**
+ * Migrate existing data to use pre-tokenized FTS fields.
+ * Idempotent — safe to run multiple times.
+ */
+function migrateFtsTokenization(db: Database): void {
+  const current = db.prepare(`SELECT value FROM store_config WHERE key = 'fts_tokenize_version'`)
+    .get() as { value: string } | null | undefined;
+
+  if (current?.value === FTS_TOKENIZE_VERSION) return;
+
+  // Check if there's any data to migrate
+  const contentCount = (db.prepare(`SELECT COUNT(*) as cnt FROM content WHERE doc_fts IS NULL`)
+    .get() as { cnt: number }).cnt;
+  const docsCount = (db.prepare(`SELECT COUNT(*) as cnt FROM documents WHERE title_fts IS NULL`)
+    .get() as { cnt: number }).cnt;
+
+  if (contentCount === 0 && docsCount === 0) {
+    // No data to migrate — just mark as done
+    db.prepare(`INSERT INTO store_config (key, value) VALUES ('fts_tokenize_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(FTS_TOKENIZE_VERSION);
+    return;
+  }
+
+  const total = contentCount + docsCount;
+  console.error(`Migrating FTS tokenization for ${total} rows...`);
+
+  // Pre-compute all tokenized values outside the transaction (CPU-bound work)
+  const contentRows = db.prepare(`SELECT hash, doc FROM content WHERE doc_fts IS NULL`).all() as { hash: string; doc: string }[];
+  const docRows = db.prepare(`SELECT id, title FROM documents WHERE title_fts IS NULL`).all() as { id: number; title: string }[];
+
+  let processed = 0;
+  const contentUpdates: { hash: string; docFts: string }[] = [];
+  for (const row of contentRows) {
+    contentUpdates.push({ hash: row.hash, docFts: tokenizeForFts(row.doc) });
+    processed++;
+    if (processed % 500 === 0) {
+      console.error(`  tokenizing ${Math.round((processed / total) * 100)}% (${processed}/${total})`);
+    }
+  }
+
+  const docUpdates: { id: number; titleFts: string }[] = [];
+  for (const row of docRows) {
+    docUpdates.push({ id: row.id, titleFts: tokenizeForFts(row.title) });
+    processed++;
+    if (processed % 500 === 0) {
+      console.error(`  tokenizing ${Math.round((processed / total) * 100)}% (${processed}/${total})`);
+    }
+  }
+
+  // Apply all writes atomically so a crash mid-migration can't leave FTS empty
+  db.exec("BEGIN");
+  try {
+    const updateContent = db.prepare(`UPDATE content SET doc_fts = ? WHERE hash = ?`);
+    for (const u of contentUpdates) updateContent.run(u.docFts, u.hash);
+
+    const updateDoc = db.prepare(`UPDATE documents SET title_fts = ? WHERE id = ?`);
+    for (const u of docUpdates) updateDoc.run(u.titleFts, u.id);
+
+    // Rebuild FTS index with tokenized content
+    db.exec(`DELETE FROM documents_fts`);
+    db.exec(`
+      INSERT INTO documents_fts(rowid, filepath, title, body)
+      SELECT
+        d.id,
+        d.collection || '/' || d.path,
+        COALESCE(d.title_fts, d.title),
+        COALESCE(c.doc_fts, c.doc)
+      FROM documents d
+      JOIN content c ON c.hash = d.hash
+      WHERE d.active = 1
+    `);
+
+    // Mark migration as complete only after all writes succeed
+    db.prepare(`INSERT INTO store_config (key, value) VALUES ('fts_tokenize_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(FTS_TOKENIZE_VERSION);
+
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  console.error(`FTS tokenization migration complete (${total} rows migrated).`);
 }
 
 // =============================================================================
@@ -2061,8 +2179,9 @@ export function extractTitle(content: string, filename: string): string {
  * Uses INSERT OR IGNORE so duplicate hashes are skipped.
  */
 export function insertContent(db: Database, hash: string, content: string, createdAt: string): void {
-  db.prepare(`INSERT OR IGNORE INTO content (hash, doc, created_at) VALUES (?, ?, ?)`)
-    .run(hash, content, createdAt);
+  const docFts = tokenizeForFts(content);
+  db.prepare(`INSERT OR IGNORE INTO content (hash, doc, doc_fts, created_at) VALUES (?, ?, ?, ?)`)
+    .run(hash, content, docFts, createdAt);
 }
 
 /**
@@ -2077,15 +2196,17 @@ export function insertDocument(
   createdAt: string,
   modifiedAt: string
 ): void {
+  const titleFts = tokenizeForFts(title);
   db.prepare(`
-    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
+    INSERT INTO documents (collection, path, title, title_fts, hash, created_at, modified_at, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
     ON CONFLICT(collection, path) DO UPDATE SET
       title = excluded.title,
+      title_fts = excluded.title_fts,
       hash = excluded.hash,
       modified_at = excluded.modified_at,
       active = 1
-  `).run(collectionName, path, title, hash, createdAt, modifiedAt);
+  `).run(collectionName, path, title, titleFts, hash, createdAt, modifiedAt);
 }
 
 /**
@@ -2112,8 +2233,9 @@ export function updateDocumentTitle(
   title: string,
   modifiedAt: string
 ): void {
-  db.prepare(`UPDATE documents SET title = ?, modified_at = ? WHERE id = ?`)
-    .run(title, modifiedAt, documentId);
+  const titleFts = tokenizeForFts(title);
+  db.prepare(`UPDATE documents SET title = ?, title_fts = ?, modified_at = ? WHERE id = ?`)
+    .run(title, titleFts, modifiedAt, documentId);
 }
 
 /**
@@ -2127,8 +2249,9 @@ export function updateDocument(
   hash: string,
   modifiedAt: string
 ): void {
-  db.prepare(`UPDATE documents SET title = ?, hash = ?, modified_at = ? WHERE id = ?`)
-    .run(title, hash, modifiedAt, documentId);
+  const titleFts = tokenizeForFts(title);
+  db.prepare(`UPDATE documents SET title = ?, title_fts = ?, hash = ?, modified_at = ? WHERE id = ?`)
+    .run(title, titleFts, hash, modifiedAt, documentId);
 }
 
 /**
@@ -2803,6 +2926,7 @@ function sanitizeHyphenatedTerm(term: string): string {
  * - Negation: -term or -"phrase" → uses FTS5 NOT operator
  * - Hyphenated tokens: multi-agent, DEC-0054, gpt-4 → treated as phrases
  * - Plain terms: term → "term"* (prefix match)
+ * - Chinese terms: automatically segmented via jieba for CJK-aware matching
  *
  * FTS5 NOT is a binary operator: `term1 NOT term2` means "match term1 but not term2".
  * So `-term` only works when there are also positive terms.
@@ -2818,6 +2942,8 @@ function sanitizeHyphenatedTerm(term: string): string {
  *   multi-agent memory      → "multi agent" AND "memory"*
  *   DEC-0054               → "dec 0054"
  *   -multi-agent            → NOT "multi agent"
+ *   机器学习                 → "机器"* AND "学习"*
+ *   "向量数据库"             → "向量 数据库"
  */
 function buildFTS5Query(query: string): string | null {
   const positive: string[] = [];
@@ -2843,9 +2969,10 @@ function buildFTS5Query(query: string): string | null {
       const phrase = s.slice(start, i).trim();
       i++; // skip closing quote
       if (phrase.length > 0) {
-        const sanitized = phrase.split(/\s+/).map(t => sanitizeFTS5Term(t)).filter(t => t).join(' ');
-        if (sanitized) {
-          const ftsPhrase = `"${sanitized}"`;  // Exact phrase, no prefix match
+        // Use tokenizeForFts for Chinese phrases, basic sanitize for English
+        const tokenized = tokenizeForFts(phrase);
+        if (tokenized) {
+          const ftsPhrase = `"${tokenized}"`;  // Exact phrase, no prefix match
           if (negated) {
             negative.push(ftsPhrase);
           } else {
@@ -2859,9 +2986,23 @@ function buildFTS5Query(query: string): string | null {
       while (i < s.length && !/[\s"]/.test(s[i]!)) i++;
       const term = s.slice(start, i);
 
-      // Handle hyphenated tokens: multi-agent, DEC-0054, gpt-4
-      // These get split into phrase queries so FTS5 porter tokenizer matches them.
-      if (isHyphenatedToken(term)) {
+      // Handle Chinese terms: tokenize with jieba and expand to multiple FTS terms
+      if (isLikelyChinese(term)) {
+        const tokens = tokenizeQuery(term);
+        for (const token of tokens) {
+          const sanitized = basicSanitize(token);
+          if (sanitized) {
+            const ftsTerm = `"${sanitized}"*`;  // Prefix match
+            if (negated) {
+              negative.push(ftsTerm);
+            } else {
+              positive.push(ftsTerm);
+            }
+          }
+        }
+      } else if (isHyphenatedToken(term)) {
+        // Handle hyphenated tokens: multi-agent, DEC-0054, gpt-4
+        // These get split into phrase queries so FTS5 porter tokenizer matches them.
         const sanitized = sanitizeHyphenatedTerm(term);
         if (sanitized) {
           const ftsPhrase = `"${sanitized}"`;  // Phrase match (no prefix)

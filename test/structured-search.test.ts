@@ -13,6 +13,7 @@ import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isLikelyChinese, tokenizeForFts, tokenizeQuery, basicSanitize, isJiebaAvailable } from "../src/tokenize.js";
 import {
   createStore,
   structuredSearch,
@@ -394,7 +395,7 @@ describe("lex query syntax", () => {
 // =============================================================================
 
 describe("buildFTS5Query (lex parser)", () => {
-  // Mirror the function for unit testing
+  // Mirror the function for unit testing — matches store.ts buildFTS5Query
   function sanitizeFTS5Term(term: string): string {
     return term.replace(/[^\p{L}\p{N}']/gu, '').toLowerCase();
   }
@@ -425,15 +426,21 @@ describe("buildFTS5Query (lex parser)", () => {
         const phrase = s.slice(start, i).trim();
         i++;
         if (phrase.length > 0) {
-          const sanitized = phrase.split(/\s+/).map((t: string) => sanitizeFTS5Term(t)).filter((t: string) => t).join(' ');
-          if (sanitized) (negated ? negative : positive).push(`"${sanitized}"`);
+          const tokenized = tokenizeForFts(phrase);
+          if (tokenized) (negated ? negative : positive).push(`"${tokenized}"`);
         }
       } else {
         const start = i;
         while (i < s.length && !/[\s"]/.test(s[i]!)) i++;
         const term = s.slice(start, i);
 
-        if (isHyphenatedToken(term)) {
+        if (isLikelyChinese(term)) {
+          const tokens = tokenizeQuery(term);
+          for (const token of tokens) {
+            const sanitized = basicSanitize(token);
+            if (sanitized) (negated ? negative : positive).push(`"${sanitized}"*`);
+          }
+        } else if (isHyphenatedToken(term)) {
           const sanitized = sanitizeHyphenatedTerm(term);
           if (sanitized) (negated ? negative : positive).push(`"${sanitized}"`);
         } else {
@@ -530,6 +537,39 @@ describe("buildFTS5Query (lex parser)", () => {
 
   test("negated hyphenated term", () => {
     expect(buildFTS5Query("performance -multi-agent")).toBe('"performance"* NOT "multi agent"');
+  });
+
+  // Chinese query tests
+  test("Chinese term is segmented by jieba", () => {
+    const result = buildFTS5Query("机器学习");
+    if (isJiebaAvailable()) {
+      // "机器学习" → "机器" AND "学习"
+      expect(result).toBe('"机器"* AND "学习"*');
+    } else {
+      expect(result).toBe('"机器学习"*');
+    }
+  });
+
+  test("Chinese mixed with English", () => {
+    const result = buildFTS5Query("机器 learning");
+    expect(result).toContain('"机器"');
+    expect(result).toContain('"learning"*');
+  });
+
+  test("Chinese quoted phrase is tokenized", () => {
+    const result = buildFTS5Query('"向量数据库"');
+    if (isJiebaAvailable()) {
+      // "向量数据库" → "向量 数据库"
+      expect(result).toBe('"向量 数据库"');
+    } else {
+      expect(result).toBe('"向量数据库"');
+    }
+  });
+
+  test("Chinese negation", () => {
+    const result = buildFTS5Query("机器 -学习");
+    expect(result).toContain('"机器"');
+    expect(result).toContain('NOT "学习"');
   });
 
   test("plain negation still works (not confused with hyphen)", () => {
